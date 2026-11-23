@@ -106,10 +106,12 @@ function syncBookingMailsToCalendar() {
 
     bookings.forEach(function (b) {
       if (eventExists(calendar, b.title, b.start)) return;
-      calendar.createEvent(b.title, b.start, b.end, {
-        description: b.description,
-        location: b.location || '',
-      });
+      const opts = { description: b.description, location: b.location || '' };
+      if (b.allDay) {
+        calendar.createAllDayEvent(b.title, b.start, opts);
+      } else {
+        calendar.createEvent(b.title, b.start, b.end, opts);
+      }
       Logger.log('予定を作成: %s (%s)', b.title, b.start);
     });
 
@@ -270,6 +272,7 @@ function parseBookingMail(subject, body, received) {
     parseFerryMail(subject, body) ||
     parseSalonMail(subject, body, received) ||
     parseHotelMail(subject, body, received) ||
+    parseTicketMail(subject, body, received) ||
     parseGenericMail(subject, body, received) ||
     []
   );
@@ -353,6 +356,53 @@ function extractHotelName(subject) {
     .trim();
   const m = cleaned.match(/^(.+?)(?:への|の)?(?:ご)?予約/);
   return m && m[1].trim() ? m[1].trim() : cleaned || '宿泊';
+}
+
+/**
+ * チケット・体験系(Trip.com、アソビュー等):
+ *   ハリー・ポッター スタジオツアー東京 チケット（大人）（14:30）×2，利用期限：2026年11月23日
+ *   利用場所：179-0074 東京都練馬区… 入園時間：14:30
+ * 「利用日」「利用期限」等のラベル付き日付と、入園時間や（14:30）の時間枠を読む。
+ */
+function parseTicketMail(subject, body, received) {
+  // チケット・入場系のメールに限定(他の案内メールの「利用期限」に反応しないため)
+  if (!/(チケット|入場|入園|入館|ツアー|体験|利用場所)/.test(body)) return null;
+
+  const d = body.match(
+    /(?:利用日|ご利用日|利用期限|入場日|入園日|入館日|来場日|開催日|公演日|参加日|体験日)[：:\s]*(?:(\d{4})[年/])?(\d{1,2})[月/](\d{1,2})日?/
+  );
+  if (!d) return null;
+
+  // 時刻: 「入園時間：14:30」等を優先、なければ「（14:30）」の時間枠
+  const t =
+    body.match(/(?:入園時間|入場時間|入館時間|開始時間|開演|集合時間|参加時間)[：:\s]*(\d{1,2}):(\d{2})/) ||
+    body.match(/[（(](\d{1,2}):(\d{2})[）)]/);
+
+  const year = d[1] ? Number(d[1]) : null;
+  const start = buildDate(year, Number(d[2]), Number(d[3]), t ? Number(t[1]) : 0, t ? Number(t[2]) : 0, received);
+  const end = t
+    ? new Date(start.getTime() + CONFIG.defaultDurationMinutes * 60 * 1000)
+    : new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1); // 時刻なしは終日
+
+  // タイトル: 「◯◯ チケット」の◯◯、なければ件名
+  const nameMatch = body.match(/([^\n|｜：:，,。]{2,40}?)\s*(?:入場)?チケット/);
+  const name = nameMatch ? nameMatch[1].trim() : subject;
+
+  const locMatch = body.match(/利用場所[：:]\s*([^\n|]+?)\s*(?:入園時間|入場時間|入館時間|[|\n]|$)/);
+
+  const bookingNumber = findBookingNumber(body);
+
+  return [
+    {
+      title: '🎫 ' + name,
+      start: start,
+      end: end,
+      allDay: !t,
+      location: locMatch ? locMatch[1].trim() : '',
+      bookingNumber: bookingNumber,
+      description: buildDescription(subject, bookingNumber),
+    },
+  ];
 }
 
 /**
