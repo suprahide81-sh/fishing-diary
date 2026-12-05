@@ -299,12 +299,16 @@ function readEventsFromImageWithGemini(blob, now) {
       '- 「明日」「来週土曜」などの相対的な表現は、画像内にその発言の送信日(トークの日付見出しなど)が' +
       '読み取れればその日を基準に、なければ今日を基準にして、実際の日付に直す\n' +
       '- 年が書かれていない日付は、今日以降で最も近い日付にする\n' +
-      '- トークの送信時刻、既読表示、画面上部の時計など、予定ではない時刻は無視する\n' +
+      '- トークの送信時刻、既読表示、画面上部の時計など、予定ではない時刻は無視する' +
+      '(ただし予定の日付の近くに書かれた時刻「15:00〜」「15時」などは予定の時刻なので必ず使う)\n' +
       '- 日付が特定できないものは含めない。同じ予定が何度も出てくる場合は1つにまとめる\n\n' +
       '各項目の書き方:\n' +
       '- title: 何の予定かを表す2〜10文字程度の短いタイトル(例: 釣り、飲み会、田中さんとランチ)。日時は含めない\n' +
       '- date: YYYY-MM-DD\n' +
-      '- start / end: 開始・終了時刻 HH:MM(24時間表記)。書かれていなければ空文字\n' +
+      '- start: 開始時刻を HH:MM(24時間表記)で。例:「2026/11/07(土) 15:00〜」なら "15:00"、' +
+      '「午後3時」なら "15:00"。時刻が書かれていない終日の予定だけ空文字\n' +
+      '- end: 終了時刻を HH:MM で。書かれていなくても所要時間(例: 60分)があれば start に足した時刻。' +
+      'どちらもなければ空文字\n' +
       '- location: 場所。書かれていなければ空文字\n' +
       '- memo: 画像内の該当部分の文章(60文字以内)\n' +
       '予定がなければ events を空の配列にする。';
@@ -331,7 +335,14 @@ function readEventsFromImageWithGemini(blob, now) {
               type: 'ARRAY',
               items: {
                 type: 'OBJECT',
-                properties: { title: str, date: str, start: str, end: str, location: str, memo: str },
+                properties: {
+                  title: str,
+                  date: { type: 'STRING', description: 'YYYY-MM-DD' },
+                  start: { type: 'STRING', description: '開始時刻 HH:MM。終日なら空文字' },
+                  end: { type: 'STRING', description: '終了時刻 HH:MM。不明なら空文字' },
+                  location: str,
+                  memo: str,
+                },
                 required: ['title', 'date'],
               },
             },
@@ -373,7 +384,8 @@ function normalizeImageEvents(data) {
   const seen = {};
   list.slice(0, 10).forEach(function (it) {
     if (!it) return;
-    const d = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(it.date || '').trim());
+    // "2026-11-07" のほか "2026/11/07 15:00" のような形でも受け付ける
+    const d = /^(\d{4})[-/年.](\d{1,2})[-/月.](\d{1,2})日?(.*)$/.exec(toHalfWidth(it.date).trim());
     if (!d) return;
     const y = Number(d[1]);
     const mo = Number(d[2]) - 1;
@@ -381,7 +393,8 @@ function normalizeImageEvents(data) {
     const day = new Date(y, mo, da);
     if (day.getMonth() !== mo || day.getDate() !== da) return; // 2/30 など存在しない日付
 
-    const st = parseHm(it.start);
+    // 開始時刻が空なら、日付欄の残りやメモ(画像内の文章)に書かれた時刻を使う
+    const st = parseHm(it.start) || parseHm(d[4]) || parseHm(it.memo);
     const en = parseHm(it.end);
     let start = day;
     let end = null;
@@ -416,14 +429,30 @@ function normalizeImageEvents(data) {
   return out;
 }
 
-/** "10:30" → [10, 30]。不正なら null */
+/**
+ * 文字列から時刻を取り出して [時, 分] を返す。見つからなければ null。
+ * "15:00" "15:00:00" "15:00〜" "15時半" "午後3時" "3:00 PM" "１５：００" などに対応
+ * (「12時間前」のような時間の長さには反応しない)
+ */
 function parseHm(s) {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '').trim());
+  const m = /(午後|午前|夜|朝|PM|AM)?\s*(\d{1,2})(?::(\d{2})|時(?!間)(半)?(?:(\d{1,2})分)?)\s*(PM|AM)?/i.exec(
+    toHalfWidth(s)
+  );
   if (!m) return null;
-  const h = Number(m[1]);
-  const mi = Number(m[2]);
+  let h = Number(m[2]);
+  const mi = m[3] ? Number(m[3]) : m[4] ? 30 : m[5] ? Number(m[5]) : 0;
+  const ap = (m[1] || m[6] || '').toUpperCase();
+  if ((ap === '午後' || ap === '夜' || ap === 'PM') && h < 12) h += 12;
+  if ((ap === '午前' || ap === 'AM') && h === 12) h = 0;
   if (h > 23 || mi > 59) return null;
   return [h, mi];
+}
+
+/** 全角の数字・コロン・スラッシュを半角にする */
+function toHalfWidth(s) {
+  return String(s || '').replace(/[０-９：／]/g, function (c) {
+    return String.fromCharCode(c.charCodeAt(0) - 0xfee0);
+  });
 }
 
 /** 時刻表示: 10:05 */
